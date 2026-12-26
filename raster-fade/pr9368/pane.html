@@ -1,0 +1,90 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="maplibre-gl.css">
+<style>html,body,#m{margin:0;height:100%}</style></head><body><div id="m"></div>
+<script type="module">
+import * as maplibregl from './maplibre-gl.mjs';
+
+// Slow motion: MapLibre's clock (animations and fades) runs at `speed` times real time.
+let speed = 1, last = performance.now(), vt = last;
+const tick = () => { const t = performance.now(); vt += (t - last) * speed; last = t; maplibregl.setNow(vt); window.__now = () => vt; requestAnimationFrame(tick); };
+tick();
+
+// Tiles arrive after a fixed delay per tile (the same in both panes), scaled by `delay`.
+let delay = 300;
+const hash = (s) => { let h = 7; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 9973; return h / 9973; };
+maplibregl.addProtocol('slow', async ({ url }) => {
+  const r = await fetch(url.replace('slow://', 'https://'), { cache: 'force-cache' });
+  if (!r.ok) throw new Error(r.status);
+  const data = await r.arrayBuffer();
+  await new Promise((res) => setTimeout(res, (0.3 + hash(url)) * delay / speed));
+  return { data };
+});
+
+const q = new URLSearchParams(location.search);
+const fade = +q.get('fade'), addLater = q.get('add') === '1';
+speed = +q.get('speed'); delay = +q.get('delay');
+const source = { type: 'raster', tileSize: 256, maxzoom: 19, tiles: ['slow://tile.openstreetmap.org/{z}/{x}/{y}.png'], attribution: '© OpenStreetMap contributors' };
+const layer = { id: 'osm', type: 'raster', source: 'osm', paint: { 'raster-fade-duration': fade } };
+const map = window.map = new maplibregl.Map({
+  container: 'm', center: [19.15, 48.75], zoom: 10, maxPitch: 85, fadeDuration: 0,
+  style: { version: 8, sources: addLater ? {} : { osm: source }, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#ddd' } }, ...(addLater ? [] : [layer])] },
+});
+map.once('load', () => { if (addLater) { map.addSource('osm', source); map.addLayer(layer); } });
+
+// Pop detector: flags a tile drawn at (nearly) full opacity where, in the previous frame, the area showed no picture
+// ("over grey") or a tile of another zoom ("swap"), without a cross-fade. Records go to window.__pops.
+const pops = window.__pops = [];
+let prevDraw = new Map(), frameNo = 0;
+const nm = (id) => { const c = id.canonical; return `${c.z}/${c.x}/${c.y}${id.wrap ? '@' + id.wrap : ''}`; };
+const desc = (t, now) => `${t.state}${t.hasData() ? '' : ' NODATA'} op=${t.fadeOpacity.toFixed(2)} role=${t.fadingRole ?? '-'} dir=${t.fadingDirection ?? '-'} parent=${t.fadingParentID ? nm(t.fadingParentID) : '-'} self=${!!t.selfFading} age=${Math.round(now - t.timeAdded)} end=${t.fadeEndTime ? Math.round(t.fadeEndTime - now) : '-'} origin=${t.__origin ?? '?'}${t.__addedAt ? '@' + Math.round(now - t.__addedAt) : ''}`;
+const related = (a, b) => a.key !== b.key && (a.isChildOf(b) || b.isChildOf(a));
+const check = (tm, layer, coords) => {
+  if (!tm.__wrapped) { tm.__wrapped = true; const add = tm._addTile;
+    tm._addTile = function (id) { const had = !!this._inViewTiles.getTileById(id.key); const t = add.call(this, id);
+      if (!had && t) { t.__origin = t.hasData() ? 'cache' : 'new'; t.__addedAt = window.__now(); } return t; }; }
+  frameNo++;
+  const now = window.__now(), fd = layer.paint.get('raster-fade-duration'), cur = new Map();
+  for (const id of coords) { const t = tm.getTile(id); if (!t) continue;
+    const parent = fd && t.fadingParentID ? tm.getLoadedTile(t.fadingParentID) : null;
+    cur.set(id.key, { id, alpha: !fd || parent ? 1 : t.selfFading ? t.fadeOpacity : 1, cross: !!parent, parentKey: parent?.tileID.key, s: desc(t, now) }); }
+  const w = map.getCanvas().clientWidth, h = map.getCanvas().clientHeight;
+  for (const [k, d] of cur) {
+    if (d.alpha < 0.9 || d.cross) continue;
+    const before = prevDraw.get(k);
+    if (before && before.alpha > 0.5) continue;
+    // share of the tile not hidden by higher-zoom tiles drawn this frame
+    const desc_ = [...cur.values()].filter((e) => e.id.isChildOf?.(d.id) && e.id.key !== k);
+    const top = desc_.filter((e) => !desc_.some((o) => o !== e && related(o.id, e.id) && e.id.isChildOf(o.id)));
+    const visible = 1 - top.reduce((s, e) => s + 4 ** -(e.id.overscaledZ - d.id.overscaledZ), 0);
+    if (visible < 0.05) continue;
+    const rel = [...prevDraw.values()].filter((e) => related(e.id, d.id));
+    const kind = rel.some((e) => e.alpha > 0.5) ? 'swap' : 'over grey';
+    const c = d.id.canonical, n = 2 ** c.z, lng = (x) => x / n * 360 - 180, lat = (y) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+    const edge = [[c.x, c.y], [c.x + 1, c.y], [c.x, c.y + 1], [c.x + 1, c.y + 1]].some(([x, y]) => { const p = map.project([lng(x), lat(y)]); return p.x < 0 || p.y < 0 || p.x > w || p.y > h; });
+    // a tile sliding into view at the edge covers what was outside the view, not grey on screen
+    if (kind === 'over grey' && edge) continue;
+    const rec = { frame: frameNo, kind, tile: nm(d.id), zoom: +map.getZoom().toFixed(2), moving: map.isMoving(), edge, visible: +visible.toFixed(2),
+      now: d.s, before: before ? `alpha ${before.alpha.toFixed(2)} ${before.s}` : 'not drawn',
+      lastFrame: rel.map((e) => `${nm(e.id)} alpha ${e.alpha.toFixed(2)}${e.cross ? ' cross' : ''}`) };
+    if (pops.length < 200) pops.push(rec);
+    console.log('POP', JSON.stringify(rec));
+    const label = (x) => `${x.kind === 'swap' ? 'over another zoom' : 'over grey'}${/origin=cache/.test(x.now) ? ', from cache' : /role=1/.test(x.now) ? ', new bigger tile' : ''}`;
+    const counts = Object.entries(Object.groupBy(pops, label)).map(([k, v]) => `${k}: ${v.length}`).join('; ');
+    parent.postMessage({ pop: pops.length, kinds: counts }, '*');
+  }
+  prevDraw = cur;
+};
+const hook = () => { const p = map.painter; if (!p || p.__hooked) return; p.__hooked = true; const orig = p.renderLayer;
+  p.renderLayer = function (painter, tm, layer, coords, ctx) { const r = orig.apply(this, arguments); if (layer.type === 'raster' && ctx?.currentPass === 'translucent' && coords?.length) check(tm, layer, coords); return r; }; };
+hook();
+
+// Camera sync:the pane the user drags tells the parent, which moves the other pane.
+const cam = () => ({ center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing(), roll: map.getRoll() });
+map.on('move', (e) => { if (e.originalEvent) parent.postMessage({ cam: cam() }, '*'); });
+addEventListener('message', ({ data, source, origin }) => {
+  if (source !== parent || origin !== location.origin) return;
+  if (data.cam) map.jumpTo(data.cam);
+  if (data.run) new Function('map', data.run)(map);
+  if (data.speed) speed = data.speed;
+  if (data.delay !== undefined) delay = data.delay;
+});
+</script></body></html>

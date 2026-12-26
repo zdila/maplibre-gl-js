@@ -1,0 +1,59 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Raster fade playground</title>
+<style>
+body{margin:0;font:14px sans-serif;display:flex;flex-direction:column;height:100vh}
+#bar{padding:6px 8px;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;background:#eee}
+#bar label{white-space:nowrap}
+#panes{flex:1;display:flex;gap:4px;background:#000}
+.pane{flex:1;display:flex;flex-direction:column}
+.pane select{font-size:14px}.pane>div{background:#eee;padding:3px}
+iframe{flex:1;border:0;width:100%}
+#help{padding:4px 8px;background:#f6f6f6;font-size:13px}
+</style></head><body>
+<div id="bar">
+  <label>Fade <input id="fade" type="number" value="300" step="100" min="0" style="width:5em"> ms</label>
+  <button id="reload">Reload maps (empties the tile cache)</button>
+  <label>Speed <select id="speed"><option value="1">1×</option><option value="0.5">½×</option><option value="0.25">¼×</option><option value="0.1">0.1×</option></select></label>
+  <label>Tile delay <input id="delay" type="range" min="0" max="2000" step="50" value="300"> <span id="dv">300</span> ms</label>
+  <span>|</span>
+  <button data-a="map.easeTo({zoom: map.getZoom() + 2, duration: 1000})">Zoom in 2</button>
+  <button data-a="map.easeTo({zoom: map.getZoom() - 2, duration: 1000})">Zoom out 2</button>
+  <button data-a="map.panBy([-1000, 0], {duration: 1000})">Pan left</button>
+  <button data-a="map.panBy([1000, 0], {duration: 1000})">Pan right</button>
+  <button data-a="map.flyTo({center: [20.1, 49.15], zoom: 12, pitch: 0, bearing: 0, duration: 2200})">Fly to Tatras</button>
+  <button data-a="map.flyTo({center: [19.6, 48.95], zoom: 11.5, pitch: 60, bearing: 40, duration: 2200})">Fly tilted</button>
+  <button data-a="map.jumpTo({center: [17.1, 48.15], zoom: 12, pitch: 0, bearing: 0, roll: 0})">Jump to Bratislava</button>
+  <button data-a="map.jumpTo({center: [19.15, 48.75], zoom: 10, pitch: 0, bearing: 0, roll: 0})">Back to start</button>
+  <button data-a="map.easeTo({pitch: map.getPitch() > 30 ? 0 : 70, duration: 1000})">Tilt</button>
+</div>
+<div id="help">Two maps in sync: MapLibre <code>main</code> and <a href="https://github.com/maplibre/maplibre-gl-js/pull/9368">#9368</a>, OSM raster tiles delayed by a fixed amount per tile. Slow down the speed to watch fades. The red counter lists tiles drawn at full opacity without a fade (read from MapLibre's internals).</div>
+<div id="panes">
+  <div class="pane"><div><select></select> <label><input type="checkbox" class="add"> layer added with <code>addLayer</code></label><b class="pop" style="color:#c00"></b></div><iframe></iframe></div>
+  <div class="pane"><div><select></select> <label><input type="checkbox" class="add"> layer added with <code>addLayer</code></label><b class="pop" style="color:#c00"></b></div><iframe></iframe></div>
+</div>
+<script>
+const builds = { main: 'main', pr9368: '#9368' };
+const panes = [...document.querySelectorAll('.pane')];
+const $ = (id) => document.getElementById(id);
+panes.forEach((p, i) => {
+  const s = p.querySelector('select');
+  for (const [k, v] of Object.entries(builds)) s.add(new Option(v, k));
+  s.value = ['main', 'pr9368'][i];
+  s.onchange = () => load(p);
+  const a = p.querySelector('.add'); a.checked = i === 1; a.onchange = () => load(p);
+});
+const load = (p) => {
+  const b = p.querySelector('select').value;
+  p.querySelector('iframe').src = `${b}/pane.html?build=${b}${p.querySelector('.add').checked ? '-addLayer' : '-style'}&fade=${$('fade').value}&add=${p.querySelector('.add').checked ? 1 : 0}&speed=${$('speed').value}&delay=${$("delay").value}&v=${Date.now()}`;
+};
+const loadAll = () => panes.forEach((p) => { p.querySelector('.pop').textContent = ''; load(p); });
+const send = (msg, except) => panes.forEach((p) => { const w = p.querySelector('iframe').contentWindow; if (w !== except) w.postMessage(msg, '*'); });
+$('reload').onclick = loadAll; $('fade').onchange = loadAll;
+// Speed and tile delay survive a reload.
+$('speed').value = localStorage.getItem('fadeSpeed') ?? '1';
+$('delay').value = $('dv').textContent = localStorage.getItem('fadeDelay') ?? '300';
+$('speed').onchange = () => { localStorage.setItem('fadeSpeed', $('speed').value); send({ speed: +$('speed').value }); };
+$('delay').oninput = () => { $('dv').textContent = $('delay').value; localStorage.setItem('fadeDelay', $('delay').value); send({ delay: +$('delay').value }); };
+document.querySelectorAll('[data-a]').forEach((b) => b.onclick = () => send({ run: b.dataset.a }));
+addEventListener('message', (e) => { if (e.origin !== location.origin) return; if (e.data.cam) send({ cam: e.data.cam }, e.source); if (e.data.pop) { const p = panes.find((p) => p.querySelector('iframe').contentWindow === e.source); p.querySelector('.pop').textContent = ` pops caught: ${e.data.pop} (${e.data.kinds})`; } });
+loadAll();
+</script></body></html>
